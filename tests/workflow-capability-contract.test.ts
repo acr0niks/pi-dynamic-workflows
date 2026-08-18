@@ -20,6 +20,7 @@ const EXPECTED_RUNTIME_GLOBALS = [
   "completenessCheck",
   "console",
   "cwd",
+  "exec",
   "gate",
   "judgePanel",
   "log",
@@ -65,6 +66,7 @@ test("capability definition inventories the settled runtime and invocation contr
   assert.deepEqual(WORKFLOW_CAPABILITY_DEFINITION.optionShapes.map((shape) => shape.id).sort(), [
     "agent-options",
     "checkpoint-options",
+    "exec-options",
     "gate-options",
     "judge-panel-options",
     "loop-until-dry-options",

@@ -58,7 +58,12 @@ const RENDERED_PROMPT_BUDGET_BYTES = 800;
 // instead. The exact wording increases the measured definition from 4,276
 // to 4,392 bytes (+116), and the accepted ceiling moves with it, from
 // 4,283 to 4,392.
-const TOOL_DEFINITION_BUDGET_BYTES = 4_392;
+//
+// Added the exec(command, opts) runtime global to the `script` description so
+// authors reach for a journaled host shell step instead of spending an agent
+// on mechanical commands, increasing the measured definition from 4,392 to
+// 4,617 bytes (+225), and the accepted ceiling moves with it.
+const TOOL_DEFINITION_BUDGET_BYTES = 4_617;
 
 test("rendered workflow prompt contribution stays within its accepted size", async () => {
   await withRenderedWorkflow(async ({ systemPrompt, promptLines }) => {
