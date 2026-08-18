@@ -1,5 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import path from "node:path";
 import vm from "node:vm";
 import type { Node } from "acorn";
 import { parse } from "acorn";
@@ -341,6 +343,35 @@ export interface CheckpointOptions {
   /** Per-checkpoint timeout in ms for the interactive prompt. */
   timeoutMs?: number;
 }
+
+/** Options for a journaled exec() shell command. */
+export interface ExecOptions {
+  /** Display label; defaults to a truncated echo of the command. */
+  label?: string;
+  /** Progress group; defaults to the current phase, like agent(). */
+  phase?: string;
+  /** Working directory. Relative paths resolve against the run's cwd. */
+  cwd?: string;
+  /** Extra environment variables layered over the host process env. */
+  env?: Record<string, string>;
+  /** Hard deadline in ms. null disables. Default DEFAULT_EXEC_TIMEOUT_MS. */
+  timeoutMs?: number | null;
+  /** Per-stream capture cap in characters. Default DEFAULT_EXEC_MAX_OUTPUT_CHARS. */
+  maxOutputChars?: number;
+}
+
+/** Result of one exec() call — journaled verbatim so resume replays it like a cached agent(). */
+export interface ExecResult {
+  /** Process exit code; null when the process was terminated by a signal. */
+  code: number | null;
+  stdout: string;
+  stderr: string;
+  /** True when either stream hit maxOutputChars and was cut. */
+  truncated: boolean;
+}
+
+const DEFAULT_EXEC_TIMEOUT_MS = 120_000;
+const DEFAULT_EXEC_MAX_OUTPUT_CHARS = 100_000;
 
 interface RuntimeState {
   currentPhase?: string;
@@ -1223,6 +1254,164 @@ export async function runWorkflow<T = unknown>(
     return reply;
   };
 
+  // Deterministic, journaled shell command — agent()'s contract without the LLM:
+  // same callSeq/journal/replay machinery (an unchanged prefix replays the cached
+  // {code, stdout, stderr} for free on resume), same limiter (so a fan-out of
+  // execs can't stampede the host), same abort wiring, zero token spend. Any
+  // exit code resolves (the script inspects result.code); only spawn failure,
+  // timeout, and abort throw — and none of those journals, so a resumed run
+  // re-executes them live instead of replaying a transient failure.
+  const exec = (command: string, execOptions: ExecOptions = {}): Promise<ExecResult> => {
+    // Track every call (awaited or not) exactly like agent() — the top-level
+    // drain in the finally below must also cover a forgotten `await exec(...)`.
+    const call = execImpl(command, execOptions);
+    shared.inFlight.add(call);
+    call.catch(() => {}).finally(() => shared.inFlight.delete(call));
+    return call;
+  };
+
+  const execImpl = async (command: string, execOptions: ExecOptions = {}): Promise<ExecResult> => {
+    throwIfAborted();
+    if (typeof command !== "string" || command.trim().length === 0) {
+      throw new TypeError("exec(command, options?) needs a non-empty command string");
+    }
+    const batch = fanoutScope.getStore();
+    // exec consumes an agent slot (like checkpoint()): maxAgents stays the one
+    // runaway backstop for EVERY journaled call, so an exec-only infinite loop
+    // still terminates. It spends no tokens, so the budget gates don't apply.
+    if (shared.agentCount >= maxAgents) {
+      throw agentLimitError();
+    }
+
+    const assignedPhase = execOptions.phase ?? state.currentPhase;
+    const callIndex = state.callSeq++;
+    const callHash = hashExec(command, execOptions, assignedPhase);
+    // Namespaced by runId like agent()'s deltaKey — see JournalEntry.runId.
+    const journalKey = `${runId}:${callIndex}`;
+    shared.agentCount++;
+    const label = execOptions.label?.trim() || `exec: ${command.length > 48 ? `${command.slice(0, 48)}…` : command}`;
+
+    const cached = options.resumeJournal?.get(journalKey);
+    if (cached != null && cached.hash === callHash && callIndex < state.firstMiss) {
+      options.onAgentStart?.({ id: journalKey, label, phase: assignedPhase, prompt: command });
+      options.onAgentEnd?.({ id: journalKey, label, phase: assignedPhase, result: cached.result, tokens: 0 });
+      return cached.result as ExecResult;
+    }
+    if (cached == null || cached.hash !== callHash) state.firstMiss = Math.min(state.firstMiss, callIndex);
+
+    return limiter(async () => {
+      const timeout = execOptions.timeoutMs !== undefined ? execOptions.timeoutMs : DEFAULT_EXEC_TIMEOUT_MS;
+      const maxChars = Math.max(1, execOptions.maxOutputChars ?? DEFAULT_EXEC_MAX_OUTPUT_CHARS);
+      const runCwd = execOptions.cwd ? path.resolve(baseCwd, execOptions.cwd) : baseCwd;
+
+      options.onAgentStart?.({ id: journalKey, label, phase: assignedPhase, prompt: command });
+
+      const externalSignal = options.signal;
+      let onExternalAbort: (() => void) | undefined;
+      let onRunFatal: (() => void) | undefined;
+      try {
+        throwIfAborted();
+        if (batch?.cancelled) throw agentLimitError();
+
+        // Same per-call abort wiring as agent(): linked to the run's external
+        // signal AND runFatalController so an in-flight command is killed when
+        // the run is stopped or its fate is sealed, instead of running on.
+        const execController = new AbortController();
+        if (isAborted()) {
+          execController.abort();
+        } else {
+          if (externalSignal) {
+            onExternalAbort = () => execController.abort();
+            externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+          }
+          onRunFatal = () => execController.abort();
+          shared.runFatalController.signal.addEventListener("abort", onRunFatal, { once: true });
+        }
+
+        const runPromise = new Promise<ExecResult>((resolve, reject) => {
+          const child = spawn(command, {
+            shell: true,
+            cwd: runCwd,
+            env: execOptions.env ? { ...process.env, ...execOptions.env } : process.env,
+            stdio: ["ignore", "pipe", "pipe"],
+            signal: execController.signal,
+          });
+          let stdout = "";
+          let stderr = "";
+          let truncated = false;
+          const capture = (current: string, chunk: Buffer): string => {
+            if (current.length >= maxChars) {
+              truncated = true;
+              return current;
+            }
+            const next = current + chunk.toString("utf8");
+            if (next.length > maxChars) {
+              truncated = true;
+              return next.slice(0, maxChars);
+            }
+            return next;
+          };
+          child.stdout?.on("data", (chunk: Buffer) => {
+            stdout = capture(stdout, chunk);
+          });
+          child.stderr?.on("data", (chunk: Buffer) => {
+            stderr = capture(stderr, chunk);
+          });
+          child.on("error", (error) => reject(error));
+          child.on("close", (code) => resolve({ code, stdout, stderr, truncated }));
+        });
+        // After a timeout the spawn promise still settles later (rejecting with
+        // "aborted" once execController fires); swallow that to avoid an
+        // unhandled rejection — same pattern as agent(). Unlike an agent
+        // session, the child's abort rejection can win the race against the
+        // timeout error itself (spawn surfaces AbortError synchronously from
+        // the kill), so record the deadline firing and re-map that abort back
+        // to a timeout in the catch below.
+        runPromise.catch(() => {});
+        let timedOut = false;
+        const result = await withTimeout(runPromise, timeout, label, () => {
+          timedOut = true;
+          execController.abort();
+        }).catch((error: unknown) => {
+          if (timedOut) {
+            throw new WorkflowError(
+              `Agent "${label}" timed out after ${timeout}ms; raise or omit timeoutMs/agentTimeoutMs to allow longer runs`,
+              WorkflowErrorCode.AGENT_TIMEOUT,
+              { recoverable: true },
+            );
+          }
+          throw error;
+        });
+
+        throwIfAborted();
+        options.onAgentJournal?.({ index: callIndex, runId, hash: callHash, result });
+        options.onAgentEnd?.({ id: journalKey, label, phase: assignedPhase, result, tokens: 0 });
+        if (result.code !== 0 || result.truncated) {
+          log(`exec "${label}" exited with code ${result.code}${result.truncated ? " (output truncated)" : ""}`);
+        }
+        return result;
+      } catch (error) {
+        if (isAborted()) throw error;
+        const workflowError = wrapError(error, { agentLabel: label });
+        logger.error(`exec ${label} failed: ${workflowError.message}`);
+        options.onAgentEnd?.({
+          id: journalKey,
+          label,
+          phase: assignedPhase,
+          result: null,
+          tokens: 0,
+          error: workflowError.message,
+          errorCode: workflowError.code,
+          recoverable: workflowError.recoverable,
+        });
+        throw workflowError;
+      } finally {
+        if (onExternalAbort) externalSignal?.removeEventListener("abort", onExternalAbort);
+        if (onRunFatal) shared.runFatalController.signal.removeEventListener("abort", onRunFatal);
+      }
+    });
+  };
+
   const runtimeImplementations = {
     agent,
     parallel,
@@ -1235,6 +1424,7 @@ export async function runWorkflow<T = unknown>(
     retry,
     gate,
     checkpoint,
+    exec,
     log,
     phase,
     args: options.args,
@@ -1512,6 +1702,27 @@ function hashCheckpoint(promptText: string, options: CheckpointOptions): string 
     default: options.default ?? null,
     headless: options.headless ?? "default",
     timeoutMs: options.timeoutMs ?? null,
+  });
+  return createHash("sha256").update(identity).digest("hex");
+}
+
+/**
+ * Stable identity hash for an exec() call. Covers everything that can change
+ * the command's outcome (command text, cwd, env overlay, deadline, capture
+ * cap, phase) but NOT the label, mirroring hashAgentCall. The "kind"
+ * discriminator keeps an exec entry from ever validating against an
+ * agent()/checkpoint() entry that landed on the same callIndex after a
+ * script edit reordered calls.
+ */
+function hashExec(command: string, options: ExecOptions, phase: string | undefined): string {
+  const identity = JSON.stringify({
+    kind: "exec",
+    command,
+    cwd: options.cwd ?? null,
+    env: options.env ?? null,
+    phase: phase ?? null,
+    timeoutMs: options.timeoutMs ?? null,
+    maxOutputChars: options.maxOutputChars ?? null,
   });
   return createHash("sha256").update(identity).digest("hex");
 }

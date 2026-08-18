@@ -43,7 +43,8 @@ export interface OptionShape {
     | "judge-panel-options"
     | "loop-until-dry-options"
     | "retry-options"
-    | "gate-options";
+    | "gate-options"
+    | "exec-options";
   options: readonly OptionDescriptor[];
 }
 
@@ -122,6 +123,7 @@ export interface WorkflowRuntimeImplementations {
   retry: unknown;
   gate: unknown;
   checkpoint: unknown;
+  exec: unknown;
   log: unknown;
   phase: unknown;
   args: unknown;
@@ -242,6 +244,17 @@ const GATE_OPTIONS: OptionShape = {
     option("attempts", "number", true, "3", [
       "authors must provide a finite integer; runtime clamps values below 1 to 1",
     ]),
+  ],
+};
+const EXEC_OPTIONS: OptionShape = {
+  id: "exec-options",
+  options: [
+    option("label", "string", true, "derived from the command text"),
+    option("phase", "string", true, "current phase"),
+    option("cwd", "string", true, "run cwd", ["relative paths resolve against the run cwd"]),
+    option("env", "Record<string, string>", true, null, ["layered over the host process environment"]),
+    option("timeoutMs", "number | null", true, "120000", ["null disables the deadline"]),
+    option("maxOutputChars", "number", true, "100000", ["per-stream capture cap; overflow sets truncated"]),
   ],
 };
 
@@ -427,6 +440,19 @@ const capabilities: readonly CapabilityDescriptor[] = [
       "journaled answers replay only within an unchanged resume prefix",
     ],
     evidence: ["tests/checkpoint.test.ts"],
+  }),
+  runtimeGlobal("exec", {
+    signature:
+      "exec(command, options?) => Promise<{ code: number | null; stdout: string; stderr: string; truncated: boolean }>",
+    optionShape: "exec-options",
+    constraints: [
+      "runs the command through the system shell on the host; no LLM call and no token spend",
+      "consumes one agent slot so maxAgents remains the runaway backstop",
+      "any exit code resolves with the result; the script inspects code — spawn failure, timeout, and abort throw instead and are never journaled",
+      "the result is journaled like an agent() result and replays only within an unchanged resume prefix",
+      "runs under the shared concurrency limiter alongside agents",
+    ],
+    evidence: ["tests/exec.test.ts"],
   }),
   runtimeGlobal("log", { signature: "log(message) => void" }),
   runtimeGlobal("phase", {
@@ -618,6 +644,7 @@ export const WORKFLOW_CAPABILITY_DEFINITION: WorkflowCapabilityDefinition = {
     LOOP_UNTIL_DRY_OPTIONS,
     RETRY_OPTIONS,
     GATE_OPTIONS,
+    EXEC_OPTIONS,
   ],
   capabilities,
   dynamicReferences: [

@@ -160,6 +160,25 @@ Every exact fact below is projected from the installed extension's capability co
 - Constraint: consumes one agent slot and no tokens
 - Constraint: journaled answers replay only within an unchanged resume prefix
 
+<a id="exec"></a>
+## exec
+
+- Classification: `runtime-global`
+- Support: `supported`
+- Signature: `exec(command, options?) => Promise<{ code: number \| null; stdout: string; stderr: string; truncated: boolean }>`
+- Option shape: `exec-options`
+- `label`: string (optional; default: derived from the command text)
+- `phase`: string (optional; default: current phase)
+- `cwd`: string (optional; default: run cwd; relative paths resolve against the run cwd)
+- `env`: Record<string, string> (optional; layered over the host process environment)
+- `timeoutMs`: number | null (optional; default: 120000; null disables the deadline)
+- `maxOutputChars`: number (optional; default: 100000; per-stream capture cap; overflow sets truncated)
+- Constraint: runs the command through the system shell on the host; no LLM call and no token spend
+- Constraint: consumes one agent slot so maxAgents remains the runaway backstop
+- Constraint: any exit code resolves with the result; the script inspects code — spawn failure, timeout, and abort throw instead and are never journaled
+- Constraint: the result is journaled like an agent() result and replays only within an unchanged resume prefix
+- Constraint: runs under the shared concurrency limiter alongside agents
+
 <a id="log"></a>
 ## log
 
